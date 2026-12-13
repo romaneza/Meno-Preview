@@ -317,8 +317,23 @@ impl Worker {
         self.log.debug(format!("SDIOConnect(3): {:?}", r3.as_ref().map(|r| r.code)));
         if let Err(e @ PtpError::Io(_)) = r3 { return Err(e); }
 
+        let mut last_check = Instant::now();
+        let mut can_poll = true;
         while !self.stopped() {
-            let Some(ev) = cam.t.poll_event(250)? else { continue };
+            let ev = cam.t.poll_event(250)?;
+            let Some(ev) = ev else {
+                // Bursts can be announced by a single event: keep checking the
+                // ObjectInMemory counter about once a second.
+                if can_poll && last_check.elapsed() > Duration::from_secs(1) {
+                    last_check = Instant::now();
+                    if self.sony_in_memory(cam)?.is_none() {
+                        can_poll = false;
+                    } else {
+                        self.sony_fetch(cam, false)?;
+                    }
+                }
+                continue;
+            };
             if ev.code != 0xC203 {
                 self.log.debug(format!("sony event 0x{:04X} {:08X?}", ev.code, ev.params));
             }
@@ -328,53 +343,60 @@ impl Worker {
                     self.copy_by_handle(cam, h)?;
                     continue;
                 }
-                // Each shot waits in camera memory under the fixed handle. The property
-                // ObjectInMemory (0xD215) tells how many: > 0x8000 means one is ready
-                // (libgphoto2). Fetching when nothing is pending makes the a6000 serve the
-                // last image again under a new name, and eventually drop off the bus.
-                let mut fetched = 0;
-                let mut exts: Vec<String> = Vec::new();
-                let started = Instant::now();
-                loop {
-                    let pending = self.sony_in_memory(cam)?;
-                    match pending {
-                        Some(n) if n > 0x8000 => {}
-                        Some(_) => {
-                            // nothing (more) in memory: wait a little for a slow body, then stop
-                            if fetched == 0 && started.elapsed() < Duration::from_secs(3) {
-                                std::thread::sleep(Duration::from_millis(150));
-                                continue;
-                            }
-                            break;
-                        }
-                        // property not readable: one fetch per event, a second only for
-                        // the other half of RAW+JPEG
-                        None if fetched >= 2 => break,
-                        None => {}
+                self.sony_fetch(cam, true)?;
+                last_check = Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy every shot waiting in camera memory (fixed handle 0xFFFFC001). The property
+    /// ObjectInMemory (0xD215) counts them: > 0x8000 means one is ready (libgphoto2).
+    /// A burst can sit there together, so keep fetching until the counter drops.
+    /// `wait`: an event just announced a shot, give a slow body up to 3 s to report it.
+    fn sony_fetch(&mut self, cam: &mut Camera<dyn Transport>, wait: bool) -> Result<()> {
+        let h = SONY_SHOT_HANDLE;
+        let mut fetched = 0;
+        let mut exts: Vec<String> = Vec::new();
+        let started = Instant::now();
+        loop {
+            let pending = self.sony_in_memory(cam)?;
+            match pending {
+                Some(n) if n > 0x8000 => {}
+                Some(_) => {
+                    // nothing (more) in memory: wait a little for a slow body, then stop
+                    if wait && fetched == 0 && started.elapsed() < Duration::from_secs(3) {
+                        std::thread::sleep(Duration::from_millis(150));
+                        continue;
                     }
-                    let info = match cam.object_info(h) {
-                        Ok(i) => i,
-                        Err(e @ PtpError::Io(_)) => return Err(e),
-                        Err(e) => {
-                            self.log.debug(format!("sony GetObjectInfo: {e}"));
-                            break;
-                        }
-                    };
-                    let ext = Path::new(&info.filename)
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    if pending.is_none() && exts.contains(&ext) {
-                        self.log.debug(format!("sony: {} looks like a repeat, stop", info.filename));
-                        break;
-                    }
-                    exts.push(ext);
-                    self.copy(cam, h, &info.filename, info.size as u64)?;
-                    fetched += 1;
-                    if fetched >= 6 {
-                        break;
-                    }
+                    break;
                 }
+                // property not readable: one fetch per event, a second only for
+                // the other half of RAW+JPEG
+                None if fetched >= 2 || !wait => break,
+                None => {}
+            }
+            let info = match cam.object_info(h) {
+                Ok(i) => i,
+                Err(e @ PtpError::Io(_)) => return Err(e),
+                Err(e) => {
+                    self.log.debug(format!("sony GetObjectInfo: {e}"));
+                    break;
+                }
+            };
+            let ext = Path::new(&info.filename)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if pending.is_none() && exts.contains(&ext) {
+                self.log.debug(format!("sony: {} looks like a repeat, stop", info.filename));
+                break;
+            }
+            exts.push(ext);
+            self.copy(cam, h, &info.filename, info.size as u64)?;
+            fetched += 1;
+            if fetched >= 50 {
+                break;
             }
         }
         Ok(())
@@ -702,6 +724,32 @@ mod tests {
     #[test]
     fn generic_ptp_flow() {
         run_case(false);
+    }
+
+    #[test]
+    fn sony_burst_with_one_event() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("mt-burst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink: Arc<dyn Sink> = Arc::new(Collect(Mutex::new(Vec::new())));
+        let lib = Library::new(dir.clone(), sink.clone()).unwrap();
+        let cam = SimCamera::new_sony();
+        let t = Tether::start(Box::new(SimBackend { cam: cam.clone(), given: false }), lib.clone(), sink, rt.handle().clone());
+        assert!(wait_for(|| cam.st.lock().unwrap().sony_handshake.len() == 3, 5));
+        // 4 shots of the same scene (same size), announced by a single event
+        for i in 1..=4 {
+            cam.shoot(&format!("DSC0000{i}.JPG"), tiny_jpeg());
+        }
+        {
+            let mut st = cam.st.lock().unwrap();
+            st.std_events.truncate(1);
+        }
+        assert!(wait_for(|| (1..=4).all(|i| dir.join(format!("DSC0000{i}.JPG")).exists()), 8), "burst not copied");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(cam.st.lock().unwrap().sony_repeat, 0, "fetched a repeat");
+        t.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
