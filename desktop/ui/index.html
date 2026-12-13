@@ -72,8 +72,9 @@
     <div id="filmstrip" class="filmstrip"></div>
   </footer>
 
-  <dialog id="settingsDlg" class="dlg">
-    <form id="settingsForm" method="dialog">
+  <div id="settingsDlg" class="modal hidden">
+  <div class="dlg">
+    <form id="settingsForm" novalidate>
       <h2>Pengaturan server FTP</h2>
       <div class="grid">
         <label>Port FTP <input name="port" type="number" min="1" max="65535" required /></label>
@@ -90,11 +91,12 @@
       <p class="muted small">Port 21 adalah bawaan kamera. Jika port 21 tidak bisa dipakai, gunakan 2121 dan isi port yang sama di kamera.
         Mode pasif dipakai sebagian besar kamera; pastikan firewall mengizinkan aplikasi ini.</p>
       <div class="dlg-actions">
-        <button value="cancel" class="btn ghost" formnovalidate>Batal</button>
-        <button id="btnSave" value="save" class="btn primary">Simpan</button>
+        <button type="button" id="btnCancel" class="btn ghost">Batal</button>
+        <button type="submit" id="btnSave" class="btn primary">Simpan</button>
       </div>
     </form>
-  </dialog>
+  </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

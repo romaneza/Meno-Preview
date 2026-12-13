@@ -250,7 +250,7 @@ function zoomAt(newScale, cx, cy) {
 function zoom100(cx, cy) {
   // 1 image pixel = 1 physical screen pixel (sharpness check)
   const vw = el.viewer.clientWidth, vh = el.viewer.clientHeight;
-  zoomAt(1 / (window.devicePixelRatio || 1), cx ?? vw / 2, cy ?? vh / 2);
+  zoomAt(1 / (window.devicePixelRatio || 1), cx == null ? vw / 2 : cx, cy == null ? vh / 2 : cy);
   S.zoom.mode = "100";
   applyZoom();
 }
@@ -289,7 +289,7 @@ $("btn100").onclick = () => zoom100();
 
 // ---------- Keyboard ----------
 window.addEventListener("keydown", (ev) => {
-  if (el.dlg.open || ev.target.tagName === "INPUT") return;
+  if (dlgOpen() || ev.target.tagName === "INPUT") return;
   switch (ev.key) {
     case "ArrowLeft": select(S.index - 1); break;
     case "ArrowRight": select(S.index + 1); break;
@@ -316,15 +316,25 @@ function addLog(level, msg, time) {
 // ---------- Settings ----------
 function openSettings() {
   const f = el.form, s = S.settings;
-  for (const k of ["port", "username", "password", "passive_start", "passive_end", "save_dir"]) f.elements[k].value = s[k] ?? "";
+  for (const k of ["port", "username", "password", "passive_start", "passive_end", "save_dir"]) f.elements[k].value = s[k] == null ? "" : s[k];
   f.elements.allow_active.checked = !!s.allow_active;
   f.elements.date_subfolder.checked = !!s.date_subfolder;
-  el.dlg.showModal();
+  el.dlg.classList.remove("hidden");
 }
+function dlgOpen() { return !el.dlg.classList.contains("hidden"); }
+function closeSettings() { el.dlg.classList.add("hidden"); }
+
+$("btnCancel").onclick = closeSettings;
+el.dlg.addEventListener("mousedown", (ev) => { if (ev.target === el.dlg) closeSettings(); });
+window.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && dlgOpen()) closeSettings(); });
 
 el.form.addEventListener("submit", async (ev) => {
-  if (ev.submitter && ev.submitter.value !== "save") return;
+  ev.preventDefault();
   const f = el.form;
+  const port = parseInt(f.elements.port.value, 10);
+  if (!(port >= 1 && port <= 65535)) { alertField(f.elements.port, "Port harus 1–65535"); return; }
+  if (!f.elements.save_dir.value.trim()) { alertField(f.elements.save_dir, "Folder simpan wajib diisi"); return; }
+  closeSettings();
   const s = {
     port: +f.elements.port.value,
     username: f.elements.username.value.trim(),
@@ -337,7 +347,7 @@ el.form.addEventListener("submit", async (ev) => {
   };
   try {
     await invoke("save_settings", { settings: s });
-    S.settings = s;
+    S.settings = await invoke("get_settings");
     addLog("info", "Pengaturan disimpan");
     if (S.running) {
       await invoke("start_server"); // restart with new settings
@@ -354,6 +364,8 @@ $("btnPick").onclick = async () => {
   const dir = await T.dialog.open({ directory: true, defaultPath: el.form.elements.save_dir.value || undefined });
   if (dir) el.form.elements.save_dir.value = dir;
 };
+
+function alertField(input, msg) { addLog("warn", msg); input.focus(); input.style.borderColor = "var(--err)"; setTimeout(() => { input.style.borderColor = ""; }, 2500); }
 
 function saveUiPrefs() { localStorage.setItem("autoAdvance", el.auto.checked ? "1" : "0"); }
 

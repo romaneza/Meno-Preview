@@ -34,6 +34,30 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Repair invalid values (e.g. a form saved empty on an old WebView) so the server can
+    /// always start: port 0 -> 21, bad passive range -> 50000-50100, relative/empty folder -> default.
+    pub fn sanitized(mut self) -> Self {
+        let d = Settings::default();
+        if self.ftp.port == 0 {
+            // Port 0 only comes from a form saved empty: treat the whole file as broken.
+            return d;
+        }
+        if self.ftp.passive_start < 1024 || self.ftp.passive_end < 1024 {
+            self.ftp.passive_start = d.ftp.passive_start;
+            self.ftp.passive_end = d.ftp.passive_end;
+        }
+        self.ftp.username = self.ftp.username.trim().to_string();
+        let dir = self.save_dir.trim().to_string();
+        if dir.is_empty() || !std::path::Path::new(&dir).is_absolute() {
+            self.save_dir = d.save_dir;
+        } else {
+            self.save_dir = dir;
+        }
+        self
+    }
+}
+
 struct TauriSink(AppHandle);
 
 impl Sink for TauriSink {
@@ -72,8 +96,9 @@ fn settings_path(app: &AppHandle) -> Option<PathBuf> {
 fn load_settings(app: &AppHandle) -> Settings {
     settings_path(app)
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
         .unwrap_or_default()
+        .sanitized()
 }
 
 fn local_ips() -> Vec<NetIf> {
@@ -103,6 +128,7 @@ async fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
+    let settings = settings.sanitized();
     if let Some(p) = settings_path(&app) {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -135,7 +161,12 @@ async fn start_server(app: AppHandle, state: State<'_, AppState>) -> Result<Stat
     if settings.date_subfolder {
         root.push(chrono::Local::now().format("%Y-%m-%d").to_string());
     }
-    std::fs::create_dir_all(&root).map_err(|e| format!("Tidak bisa membuat folder {}: {e}", root.display()))?;
+    std::fs::create_dir_all(&root).map_err(|e| {
+        format!(
+            "Tidak bisa membuat folder {}: {e}. Pilih folder simpan lain di Pengaturan (misalnya di Pictures).",
+            root.display()
+        )
+    })?;
     let sink: Arc<dyn Sink> = Arc::new(TauriSink(app.clone()));
     // Keep the library if the folder did not change, so the filmstrip survives a restart.
     let lib = match &inner.library {
