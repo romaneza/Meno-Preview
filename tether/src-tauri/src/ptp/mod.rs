@@ -24,6 +24,7 @@ pub const OC_CANON_EOS_SET_REMOTE_MODE: u16 = 0x9114;
 pub const OC_CANON_EOS_SET_EVENT_MODE: u16 = 0x9115;
 pub const OC_CANON_EOS_GET_EVENT: u16 = 0x9116;
 pub const OC_CANON_EOS_TRANSFER_COMPLETE: u16 = 0x9117;
+pub const OC_CANON_EOS_PC_HDD_CAPACITY: u16 = 0x911A;
 
 // Sony vendor operations ("PC Remote" mode)
 pub const OC_SONY_SDIO_CONNECT: u16 = 0x9201;
@@ -227,13 +228,14 @@ impl DeviceInfo {
 
     pub fn is_sony_remote(&self) -> bool {
         let sony = self.vendor_ext_id == VENDOR_SONY || self.manufacturer.to_lowercase().contains("sony");
-        sony && self.supports(OC_SONY_SDIO_CONNECT)
+        // Some bodies only list the Sony operations after the handshake.
+        sony && (self.supports(OC_SONY_SDIO_CONNECT) || self.vendor_ext_id == VENDOR_SONY || self.operations.iter().any(|o| *o >= 0x9200 && *o < 0x9300) || self.manufacturer.to_lowercase().contains("sony"))
     }
 
     /// "Canon EOS R5" (avoids "Canon Inc. Canon EOS R5").
     pub fn display_name(&self) -> String {
         let model = self.model.trim();
-        let make = self.manufacturer.split_whitespace().next().unwrap_or("").trim_end_matches(['.', ',']);
+        let make = self.manufacturer.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
         if model.is_empty() {
             return self.manufacturer.trim().to_string();
         }
@@ -364,6 +366,8 @@ mod tests {
     fn display_name() {
         let d = DeviceInfo { manufacturer: "Canon Inc.".into(), model: "Canon EOS R5".into(), ..Default::default() };
         assert_eq!(d.display_name(), "Canon EOS R5");
+        let d = DeviceInfo { manufacturer: "Canon.Inc".into(), model: "Canon EOS R6m2".into(), ..Default::default() };
+        assert_eq!(d.display_name(), "Canon EOS R6m2");
         let d = DeviceInfo { manufacturer: "Nikon Corporation".into(), model: "Z 6_2".into(), ..Default::default() };
         assert_eq!(d.display_name(), "Nikon Z 6_2");
     }

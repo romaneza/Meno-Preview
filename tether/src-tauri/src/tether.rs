@@ -111,7 +111,7 @@ impl Worker {
     }
 
     fn run(mut self) {
-        self.log.debug("==== MenoTether lite worker start ====");
+        self.log.debug(format!("==== MenoTether lite v{} worker start ({}) ====", env!("CARGO_PKG_VERSION"), std::env::consts::OS));
         while !self.stopped() {
             let found = self.backend.find(&self.log);
             let Some((t, label)) = found else {
@@ -173,8 +173,31 @@ impl Worker {
         put_u32(&mut d, 12);
         put_u32(&mut d, DPC_CANON_EOS_CAPTURE_DESTINATION);
         put_u32(&mut d, 4);
-        if let Err(e) = cam.op_out(OC_CANON_EOS_SET_DEVICE_PROP_VALUE_EX, &[], &d) {
-            self.log.debug(format!("set capture destination failed: {e}"));
+        let mut dest_ok = false;
+        for attempt in 0..10 {
+            match cam.t.transact(OC_CANON_EOS_SET_DEVICE_PROP_VALUE_EX, &[], Some(&d), false) {
+                Ok(r) if r.code == RC_OK => {
+                    dest_ok = true;
+                    break;
+                }
+                Ok(r) => {
+                    self.log.debug(format!("set capture destination attempt {attempt}: 0x{:04X}", r.code));
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e @ PtpError::Io(_)) => return Err(e),
+                Err(e) => {
+                    self.log.debug(format!("set capture destination attempt {attempt}: {e}"));
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+        self.log.debug(format!("capture destination = card: {dest_ok}"));
+        // Tell the camera the computer has plenty of room, so it never shows "PC Full"
+        // (it does when it believes shots go to the computer and the host reported 0 bytes).
+        match cam.t.transact(OC_CANON_EOS_PC_HDD_CAPACITY, &[0x0FFF_FFFF, 0x0000_1000, 1], None, false) {
+            Ok(r) => self.log.debug(format!("PCHDDCapacity -> 0x{:04X}", r.code)),
+            Err(e @ PtpError::Io(_)) => return Err(e),
+            Err(e) => self.log.debug(format!("PCHDDCapacity failed: {e}")),
         }
 
         // The first GetEvent calls dump the camera's whole state (and sometimes existing

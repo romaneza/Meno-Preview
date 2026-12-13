@@ -158,7 +158,7 @@ async fn start_tether(app: AppHandle, state: State<'_, AppState>) -> Result<Stat
         }
     };
     let t = tether::Tether::start(platform_backend(), lib.clone(), sink.clone(), tokio::runtime::Handle::current());
-    sink.log("ok", format!("Menunggu kamera di kabel USB. Folder: {}", root.display()));
+    sink.log("ok", format!("MenoTether lite v{}: menunggu kamera di kabel USB. Folder: {}", env!("CARGO_PKG_VERSION"), root.display()));
     inner.tether = Some(t);
     inner.library = Some(lib);
     Ok(status_of(&inner))
