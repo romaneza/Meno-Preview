@@ -37,6 +37,21 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "10.15"
         run: npx tauri build ${{ matrix.args }}
+      - name: Check macOS 10.15 compatibility (no strong links to macOS 11+ frameworks)
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          BIN=$(ls -d src-tauri/target/*/release/bundle/macos/MenoPreview.app/Contents/MacOS/menopreview | head -1)
+          echo "Binary: $BIN"
+          otool -L "$BIN"
+          for arch in x86_64 arm64; do
+            echo "== $arch load commands"
+            otool -arch $arch -l "$BIN" | grep -A2 -E "LC_LOAD(_WEAK)?_DYLIB" | grep -E "cmd|name" | paste - - | grep -i UniformType || true
+            if otool -arch $arch -l "$BIN" | grep -A2 "cmd LC_LOAD_DYLIB$" | grep -q UniformTypeIdentifiers; then
+              echo "::error::UniformTypeIdentifiers is strongly linked ($arch); app will crash on macOS 10.15"; exit 1
+            fi
+            otool -arch $arch -l "$BIN" | grep -A3 LC_BUILD_VERSION | grep minos
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: MenoPreview-${{ matrix.platform }}
