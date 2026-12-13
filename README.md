@@ -56,16 +56,15 @@ docs/      Gambar untuk README
 
 ## ⬇️ Download
 
-Installer dibuat otomatis oleh GitHub Actions:
+Unduh installer versi terbaru di halaman **[Releases](../../releases/latest)**:
 
-1. Buka tab **Actions**.
-2. Pilih **Desktop (macOS + Windows)** atau **Android APK**, lalu **Run workflow**.
-3. Setelah selesai (± 10–15 menit), unduh dari bagian **Artifacts**:
-   - `MenoPreview-macos-latest` → `.dmg` (universal: Mac Intel & Apple Silicon, macOS 10.15+)
-   - `MenoPreview-windows-latest` → `-setup.exe` / `.msi`
-   - `MenoPreview-Android-apk` → `.apk`
+- `MenoPreview_x.y.z_universal.dmg` → macOS 10.15+ (Mac Intel & Apple Silicon)
+- `MenoPreview_x.y.z_x64-setup.exe` / `.msi` → Windows 10/11
+- `MenoPreview-Android_x.y.z.apk` → Android 11+
 
-Push tag `v*` (misalnya `v0.1.3`) juga memicu build desktop.
+**Membuat rilis baru:** naikkan `version` di `desktop/src-tauri/tauri.conf.json`, tulis catatan di
+`RELEASE_NOTES.md`, lalu merge ke `main`. Workflow **Release** akan build Mac, Windows dan Android, lalu
+menerbitkan rilis `vX.Y.Z` lengkap dengan installernya (bisa juga lewat **Actions → Release → Run workflow**).
 
 > **Aplikasi belum ditandatangani.** Di macOS: klik kanan app → **Open** → **Open**. Di Windows: SmartScreen →
 > **More info → Run anyway**. Di Android: izinkan *Install unknown apps*.
