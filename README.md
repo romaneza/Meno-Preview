@@ -50,6 +50,7 @@ tethering bawaan pabrikan.
 
 ```
 desktop/   Aplikasi macOS + Windows (Tauri v2 + Rust, UI HTML/JS)
+tether/    MenoTether lite: versi kabel USB untuk macOS + Windows (lihat tether/README.md)
 android/   Aplikasi Android (Kotlin native, tanpa dependency pihak ketiga)
 docs/      Gambar untuk README
 ```
@@ -59,11 +60,12 @@ docs/      Gambar untuk README
 Installer dibuat otomatis oleh GitHub Actions:
 
 1. Buka tab **Actions**.
-2. Pilih **Desktop (macOS + Windows)** atau **Android APK**, lalu **Run workflow**.
+2. Pilih **Desktop (macOS + Windows)**, **MenoTether lite (macOS + Windows)** atau **Android APK**, lalu **Run workflow**.
 3. Setelah selesai (± 10–15 menit), unduh dari bagian **Artifacts**:
    - `MenoPreview-macos-latest` → `.dmg` (universal: Mac Intel & Apple Silicon, macOS 10.15+)
    - `MenoPreview-windows-latest` → `-setup.exe` / `.msi`
    - `MenoPreview-Android-apk` → `.apk`
+   - `MenoTether-lite-macos-latest` / `MenoTether-lite-windows-latest` → versi kabel USB
 
 Push tag `v*` (misalnya `v0.1.3`) juga memicu build desktop.
 

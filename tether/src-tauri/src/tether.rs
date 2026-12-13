@@ -1,0 +1,498 @@
+//! The tether worker: waits for a camera on the USB cable, opens a PTP session, watches
+//! for new shots and copies each one into the session folder, then hands it to the
+//! [`Library`] (same preview/EXIF pipeline as MenoPreview).
+//!
+//! Preview only: the camera is never told to take a picture and no shooting setting is
+//! changed. The one thing set on Canon bodies is "save to memory card", so photos keep
+//! landing on the card exactly as without the cable.
+
+use crate::library::{Library, Sink};
+use crate::media::{self, Kind};
+use crate::ptp::canon::{self, EosEvent};
+use crate::ptp::*;
+use serde_json::json;
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const LOG_FILE: &str = "menotether-log.txt";
+
+/// Something that can find a connected camera and open a PTP transport to it.
+pub trait Backend: Send {
+    /// Returns an opened transport and a label for logs, or None when no camera is found.
+    fn find(&mut self, log: &Logger) -> Option<(Box<dyn Transport>, String)>;
+}
+
+/// Logs to the UI (via the sink) and to `<folder>/menotether-log.txt` for diagnosis.
+#[derive(Clone)]
+pub struct Logger {
+    sink: Arc<dyn Sink>,
+    file: Arc<Mutex<Option<std::fs::File>>>,
+}
+
+impl Logger {
+    pub fn new(sink: Arc<dyn Sink>, folder: &Path) -> Self {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(folder.join(LOG_FILE)).ok();
+        Self { sink, file: Arc::new(Mutex::new(file)) }
+    }
+    /// Shown in the activity panel and written to the log file.
+    pub fn ui(&self, level: &str, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.file_only(&format!("[{level}] {msg}"));
+        self.sink.log(level, msg);
+    }
+    /// Only written to the log file (protocol details).
+    pub fn debug(&self, msg: impl AsRef<str>) {
+        self.file_only(msg.as_ref());
+    }
+    fn file_only(&self, msg: &str) {
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S%.3f"), msg);
+        }
+    }
+    pub fn emit(&self, event: &str, payload: serde_json::Value) {
+        self.sink.emit(event, payload);
+    }
+}
+
+pub struct Tether {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub camera: Arc<Mutex<Option<String>>>,
+}
+
+impl Tether {
+    pub fn start(backend: Box<dyn Backend>, lib: Arc<Library>, sink: Arc<dyn Sink>, rt: tokio::runtime::Handle) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let camera = Arc::new(Mutex::new(None));
+        let log = Logger::new(sink, &lib.root);
+        let w = Worker { stop: stop.clone(), camera: camera.clone(), lib, log, rt, backend };
+        let thread = std::thread::Builder::new().name("tether".into()).spawn(move || w.run()).ok();
+        Self { stop, thread, camera }
+    }
+
+    /// Stop the worker and wait for it to release the camera.
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Tether {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Worker {
+    stop: Arc<AtomicBool>,
+    camera: Arc<Mutex<Option<String>>>,
+    lib: Arc<Library>,
+    log: Logger,
+    rt: tokio::runtime::Handle,
+    backend: Box<dyn Backend>,
+}
+
+impl Worker {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self, ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until && !self.stopped() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn run(mut self) {
+        self.log.debug("==== MenoTether lite worker start ====");
+        while !self.stopped() {
+            let found = self.backend.find(&self.log);
+            let Some((t, label)) = found else {
+                self.sleep(1500);
+                continue;
+            };
+            self.log.debug(format!("device found: {label} via {}", t.kind()));
+            let mut cam = Camera::new(t);
+            let res = self.session(&mut cam);
+            cam.close_session();
+            let was = self.camera.lock().unwrap().take();
+            self.log.emit("camera", json!({ "connected": false }));
+            match res {
+                Ok(()) => {
+                    if let Some(name) = was {
+                        self.log.ui("info", format!("{name} dilepas"));
+                    }
+                }
+                Err(e) => {
+                    let name = was.unwrap_or(label);
+                    self.log.ui("warn", format!("Koneksi ke {name} terputus: {e}"));
+                }
+            }
+            self.sleep(2000);
+        }
+        self.log.debug("==== worker stop ====");
+    }
+
+    fn session(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
+        cam.open_session()?;
+        let di = cam.device_info()?;
+        let name = di.display_name();
+        self.log.debug(format!(
+            "DeviceInfo: manufacturer={:?} model={:?} vendor_ext={} desc={:?} ops={:04X?} events={:04X?}",
+            di.manufacturer, di.model, di.vendor_ext_id, di.vendor_ext_desc, di.operations, di.events
+        ));
+        *self.camera.lock().unwrap() = Some(name.clone());
+        self.log.emit("camera", json!({ "connected": true, "name": name }));
+        self.log.ui("ok", format!("{name} terhubung lewat {}. Silakan memotret.", cam.t.kind()));
+        if di.is_canon_eos() {
+            self.watch_canon(cam)
+        } else {
+            self.watch_generic(cam)
+        }
+    }
+
+    // ---------------- Canon EOS ----------------
+
+    fn watch_canon(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
+        if let Err(e) = cam.op(OC_CANON_EOS_SET_REMOTE_MODE, &[1]) {
+            self.log.debug(format!("SetRemoteMode(1) failed: {e}"));
+        }
+        cam.op(OC_CANON_EOS_SET_EVENT_MODE, &[1])?;
+        // Keep shots on the memory card (4). Without this some bodies hold them in RAM
+        // for the computer, and they would be lost if the app closed.
+        let mut d = Vec::new();
+        put_u32(&mut d, 12);
+        put_u32(&mut d, DPC_CANON_EOS_CAPTURE_DESTINATION);
+        put_u32(&mut d, 4);
+        if let Err(e) = cam.op_out(OC_CANON_EOS_SET_DEVICE_PROP_VALUE_EX, &[], &d) {
+            self.log.debug(format!("set capture destination failed: {e}"));
+        }
+
+        // The first GetEvent calls dump the camera's whole state (and sometimes existing
+        // folders/files). Skip that so only shots taken from now on are copied.
+        let start = Instant::now();
+        let mut drained = 0;
+        loop {
+            let evs = self.get_eos_events(cam)?;
+            drained += evs.len();
+            if (evs.is_empty() && start.elapsed() > Duration::from_millis(400)) || start.elapsed() > Duration::from_secs(4) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.log.debug(format!("initial event dump: {drained} records skipped"));
+
+        let mut seen: HashSet<u32> = HashSet::new();
+        while !self.stopped() {
+            let evs = self.get_eos_events(cam)?;
+            for ev in evs {
+                match ev {
+                    EosEvent::ObjectAdded { handle, format, size, name, .. } => {
+                        self.log.debug(format!("ObjectAdded h=0x{handle:08X} fmt=0x{format:04X} size={size} name={name:?}"));
+                        if format == OFC_ASSOCIATION || !seen.insert(handle) {
+                            continue;
+                        }
+                        self.copy(cam, handle, &name, size)?;
+                    }
+                    EosEvent::RequestTransfer { handle, size, name } => {
+                        self.log.debug(format!("RequestTransfer h=0x{handle:08X} size={size} name={name:?}"));
+                        if seen.insert(handle) {
+                            self.copy(cam, handle, &name, size)?;
+                        }
+                        let _ = cam.op(OC_CANON_EOS_TRANSFER_COMPLETE, &[handle]);
+                    }
+                    EosEvent::Other(t) => {
+                        if t != 0xC189 && t != 0xC18A {
+                            self.log.debug(format!("event 0x{t:04X}"));
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Ok(())
+    }
+
+    fn get_eos_events(&self, cam: &mut Camera<dyn Transport>) -> Result<Vec<EosEvent>> {
+        for _ in 0..40 {
+            let r = cam.t.transact(OC_CANON_EOS_GET_EVENT, &[], None, true)?;
+            match r.code {
+                RC_OK => return Ok(canon::parse_events(&r.data)),
+                RC_DEVICE_BUSY => std::thread::sleep(Duration::from_millis(100)),
+                c => return Err(PtpError::Response(OC_CANON_EOS_GET_EVENT, c)),
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    // ---------------- Other cameras (standard PTP) ----------------
+
+    fn watch_generic(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
+        let mut known: HashSet<u32> = cam.object_handles().unwrap_or_default().into_iter().collect();
+        self.log.debug(format!("generic mode: {} objects on camera", known.len()));
+        let mut last_scan = Instant::now();
+        while !self.stopped() {
+            if let Some(ev) = cam.t.poll_event(250)? {
+                self.log.debug(format!("event 0x{:04X} {:08X?}", ev.code, ev.params));
+                if ev.code == EC_OBJECT_ADDED {
+                    if let Some(&h) = ev.params.first() {
+                        if known.insert(h) {
+                            self.copy_by_handle(cam, h)?;
+                        }
+                    }
+                }
+                continue;
+            } else if !cam.t.needs_session() {
+                // no event channel: just pace the polling below
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            // Fallback for cameras that do not send ObjectAdded: compare the file list.
+            if last_scan.elapsed() > Duration::from_secs(2) {
+                last_scan = Instant::now();
+                let now = cam.object_handles()?;
+                let mut new: Vec<u32> = now.iter().copied().filter(|h| !known.contains(h)).collect();
+                new.sort_unstable();
+                for h in new {
+                    known.insert(h);
+                    self.copy_by_handle(cam, h)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_by_handle(&mut self, cam: &mut Camera<dyn Transport>, h: u32) -> Result<()> {
+        let info = match cam.object_info(h) {
+            Ok(i) => i,
+            Err(e @ PtpError::Io(_)) => return Err(e),
+            Err(e) => {
+                self.log.debug(format!("GetObjectInfo 0x{h:08X} failed: {e}"));
+                return Ok(());
+            }
+        };
+        if info.format == OFC_ASSOCIATION {
+            return Ok(());
+        }
+        self.copy(cam, h, &info.filename, info.size as u64)
+    }
+
+    // ---------------- Download ----------------
+
+    fn copy(&mut self, cam: &mut Camera<dyn Transport>, handle: u32, name: &str, size: u64) -> Result<()> {
+        let mut name = sanitize(name);
+        if name.is_empty() {
+            match cam.object_info(handle) {
+                Ok(i) if i.format == OFC_ASSOCIATION => return Ok(()),
+                Ok(i) => name = sanitize(&i.filename),
+                Err(e) => self.log.debug(format!("GetObjectInfo failed: {e}")),
+            }
+            if name.is_empty() {
+                name = format!("IMG_{handle:08X}.JPG");
+            }
+        }
+        let kind = media::classify(Path::new(&name));
+        if kind == Kind::Other {
+            self.log.ui("info", format!("Dilewati (bukan foto): {name}"));
+            return Ok(());
+        }
+        let started = Instant::now();
+        let data = {
+            let mut tries = 0;
+            loop {
+                match cam.t.transact(OC_GET_OBJECT, &[handle], None, true)? {
+                    r if r.code == RC_OK => break r.data,
+                    r if r.code == RC_DEVICE_BUSY && tries < 50 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    r => {
+                        self.log.ui("warn", format!("Gagal menyalin {name} (kode 0x{:04X})", r.code));
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if size > 0 && (data.len() as u64) < size {
+            self.log.ui("warn", format!("{name}: hanya {} dari {size} byte diterima", data.len()));
+        }
+        let root = self.lib.root.clone();
+        let path = match write_unique(&root, &name, &data) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                self.log.debug(format!("{name} already in folder with same size, skipped"));
+                return Ok(());
+            }
+            Err(e) => {
+                self.log.ui("error", format!("Tidak bisa menyimpan {name}: {e}"));
+                return Ok(());
+            }
+        };
+        let secs = started.elapsed().as_secs_f32();
+        self.log.ui("ok", format!("Diterima {} ({}, {secs:.1} dtk)", file_name(&path), fmt_mb(data.len())));
+        let lib = self.lib.clone();
+        let len = data.len() as u64;
+        self.rt.spawn(async move { lib.on_file(path, Some(len)).await });
+        Ok(())
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+fn fmt_mb(n: usize) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{} KB", n / 1024)
+    }
+}
+
+/// Keep only a plain file name (no folders, no characters Windows rejects).
+pub fn sanitize(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    base.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect::<String>()
+        .trim()
+        .trim_start_matches('.')
+        .to_string()
+}
+
+/// Write `data` as `dir/name`. If a file with that name exists: same size -> None (already
+/// copied), otherwise use name_1, name_2, ... Writes to a temp file first.
+pub fn write_unique(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<Option<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    let p = Path::new(name);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    let mut target = dir.join(name);
+    let mut i = 1;
+    while let Ok(md) = std::fs::metadata(&target) {
+        if md.len() == data.len() as u64 {
+            return Ok(None);
+        }
+        target = dir.join(format!("{stem}_{i}{ext}"));
+        i += 1;
+    }
+    let tmp = dir.join(format!(".{}.part", file_name(&target)));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(Some(target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ptp::usb::{sim::SimCamera, UsbTransport};
+
+    struct Collect(Mutex<Vec<(String, serde_json::Value)>>);
+    impl Sink for Collect {
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+        }
+    }
+
+    struct SimBackend {
+        cam: SimCamera,
+        given: bool,
+    }
+    impl Backend for SimBackend {
+        fn find(&mut self, _log: &Logger) -> Option<(Box<dyn Transport>, String)> {
+            if self.given || self.cam.st.lock().unwrap().unplugged {
+                return None;
+            }
+            self.given = true;
+            Some((Box::new(UsbTransport::new(self.cam.clone())), "sim".into()))
+        }
+    }
+
+    fn tiny_jpeg() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(64, 48, image::Rgb([200, 100, 50]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    }
+
+    fn wait_for(pred: impl Fn() -> bool, secs: u64) -> bool {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pred()
+    }
+
+    fn run_case(canon: bool) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("mt-test-{}-{}", canon, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = Arc::new(Collect(Mutex::new(Vec::new())));
+        let sink_dyn: Arc<dyn Sink> = sink.clone();
+        let lib = Library::new(dir.clone(), sink_dyn.clone()).unwrap();
+        let cam = SimCamera::new(canon);
+        // a photo already on the card before connecting must NOT be copied
+        cam.shoot("OLD_0001.JPG", tiny_jpeg());
+        let t = Tether::start(Box::new(SimBackend { cam: cam.clone(), given: false }), lib.clone(), sink_dyn, rt.handle().clone());
+        assert!(wait_for(|| t.camera.lock().unwrap().is_some(), 5), "camera never connected");
+        if canon {
+            // wait for the initial event drain
+            std::thread::sleep(Duration::from_millis(800));
+            let st = cam.st.lock().unwrap();
+            assert_eq!(st.event_mode, 1);
+            assert_eq!(st.capture_dest, 4, "must keep photos on the card");
+        }
+        cam.shoot("IMG_0002.JPG", tiny_jpeg());
+        cam.shoot("IMG_0002.CR3", b"not really raw".to_vec());
+        cam.shoot("MVI_0003.MP4", vec![0u8; 100]);
+        assert!(wait_for(|| lib.photos().len() == 1 && lib.photos()[0].raw_path.is_some() && lib.photos()[0].jpeg_path.is_some(), 8), "photo not processed: {:?}", lib.photos());
+        assert!(dir.join("IMG_0002.JPG").exists());
+        assert!(dir.join("IMG_0002.CR3").exists());
+        assert!(!dir.join("OLD_0001.JPG").exists());
+        assert!(!dir.join("MVI_0003.MP4").exists());
+        let p = &lib.photos()[0];
+        assert_eq!(p.name, "IMG_0002.JPG");
+        assert!(p.thumb.is_some());
+        // unplug -> disconnected event
+        cam.st.lock().unwrap().unplugged = true;
+        assert!(wait_for(|| t.camera.lock().unwrap().is_none(), 5));
+        t.stop();
+        let events = sink.0.lock().unwrap();
+        assert!(events.iter().any(|(e, p)| e == "camera" && p["connected"] == true));
+        assert!(events.iter().any(|(e, p)| e == "camera" && p["connected"] == false));
+        assert!(dir.join(LOG_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canon_eos_flow() {
+        run_case(true);
+    }
+
+    #[test]
+    fn generic_ptp_flow() {
+        run_case(false);
+    }
+
+    #[test]
+    fn unique_names() {
+        let dir = std::env::temp_dir().join(format!("mt-uniq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(write_unique(&dir, "A.JPG", b"123").unwrap(), Some(dir.join("A.JPG")));
+        assert_eq!(write_unique(&dir, "A.JPG", b"123").unwrap(), None);
+        assert_eq!(write_unique(&dir, "A.JPG", b"1234").unwrap(), Some(dir.join("A_1.JPG")));
+        assert_eq!(sanitize("DCIM/100CANON/IMG_1.CR3"), "IMG_1.CR3");
+        assert_eq!(sanitize("..\\x:y.jpg"), "xy.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
