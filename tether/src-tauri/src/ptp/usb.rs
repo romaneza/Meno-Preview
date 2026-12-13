@@ -198,6 +198,10 @@ pub mod sim {
         pub ops_seen: Vec<u16>,
         pub unplugged: bool,
         pub transfer_complete: Vec<u32>,
+        /// Sony PC Remote mode: shots wait in memory under handle 0xFFFFC001.
+        pub sony: bool,
+        pub sony_queue: VecDeque<(String, Vec<u8>)>,
+        pub sony_handshake: Vec<u32>,
     }
 
     #[derive(Clone)]
@@ -222,9 +226,22 @@ pub mod sim {
             }
         }
 
+        pub fn new_sony() -> Self {
+            let c = Self::new(false);
+            c.st.lock().unwrap().sony = true;
+            c
+        }
+
         /// Simulate pressing the shutter: the camera writes `name` to the card.
         pub fn shoot(&self, name: &str, data: Vec<u8>) -> u32 {
             let mut st = self.st.lock().unwrap();
+            if st.sony {
+                if st.sony_handshake.len() >= 3 {
+                    st.sony_queue.push_back((name.to_string(), data));
+                    st.std_events.push_back(Event { code: EC_SONY_OBJECT_ADDED, params: vec![SONY_SHOT_HANDLE] });
+                }
+                return SONY_SHOT_HANDLE;
+            }
             let handle = 0x9000_0000 + st.objects.len() as u32 + 1;
             if st.canon && st.event_mode == 1 {
                 // ObjectAddedEx record (libgphoto2 layout)
@@ -299,11 +316,13 @@ pub mod sim {
                 OC_GET_DEVICE_INFO => {
                     let mut d = Vec::new();
                     put_u16(&mut d, 100);
-                    put_u32(&mut d, if st.canon { VENDOR_CANON } else { 6 });
+                    put_u32(&mut d, if st.canon { VENDOR_CANON } else if st.sony { VENDOR_SONY } else { 6 });
                     put_u16(&mut d, 100);
                     put_string(&mut d, "");
                     put_u16(&mut d, 0);
-                    let ops: Vec<u16> = if st.canon {
+                    let ops: Vec<u16> = if st.sony {
+                        vec![0x1001, 0x1002, 0x1003, 0x1008, 0x1009, 0x9201, 0x9202]
+                    } else if st.canon {
                         vec![0x1001, 0x1002, 0x1003, 0x1007, 0x1008, 0x1009, 0x9110, 0x9114, 0x9115, 0x9116, 0x9117]
                     } else {
                         vec![0x1001, 0x1002, 0x1003, 0x1007, 0x1008, 0x1009]
@@ -315,8 +334,8 @@ pub mod sim {
                     for _ in 0..4 {
                         put_u32(&mut d, 0);
                     }
-                    put_string(&mut d, if st.canon { "Canon Inc." } else { "Generic Corp" });
-                    put_string(&mut d, if st.canon { "Canon EOS R5" } else { "Cam 1" });
+                    put_string(&mut d, if st.canon { "Canon Inc." } else if st.sony { "Sony Corporation" } else { "Generic Corp" });
+                    put_string(&mut d, if st.canon { "Canon EOS R5" } else if st.sony { "ILCE-6000" } else { "Cam 1" });
                     put_string(&mut d, "1-1.0.0");
                     put_string(&mut d, "123456");
                     drop(st);
@@ -362,6 +381,42 @@ pub mod sim {
                     st.transfer_complete.push(params.first().copied().unwrap_or(0));
                     drop(st);
                     ok(self, &[]);
+                }
+                OC_SONY_SDIO_CONNECT | OC_SONY_GET_EXT_DEVICE_INFO if st.sony => {
+                    if op == OC_SONY_SDIO_CONNECT {
+                        st.sony_handshake.push(params.first().copied().unwrap_or(0));
+                    }
+                    drop(st);
+                    data(self, &[0u8; 8]);
+                }
+                _ if st.sony && (op == OC_GET_OBJECT_INFO || op == OC_GET_OBJECT) => {
+                    let front = st.sony_queue.front().cloned();
+                    if op == OC_GET_OBJECT && front.is_some() {
+                        st.sony_queue.pop_front();
+                    }
+                    drop(st);
+                    let Some((name, bytes)) = front else {
+                        self.queue_out(Self::container(TYPE_RESPONSE, 0x2009, tid, &[]));
+                        return;
+                    };
+                    if op == OC_GET_OBJECT {
+                        data(self, &bytes);
+                    } else {
+                        let mut d = Vec::new();
+                        put_u32(&mut d, 0x0001_0001);
+                        put_u16(&mut d, 0x3801);
+                        put_u16(&mut d, 0);
+                        put_u32(&mut d, bytes.len() as u32);
+                        d.extend_from_slice(&[0u8; 26]);
+                        put_u32(&mut d, 0);
+                        d.extend_from_slice(&[0u8; 10]);
+                        put_string(&mut d, &name);
+                        data(self, &d);
+                    }
+                }
+                OC_GET_OBJECT_HANDLES if st.sony => {
+                    drop(st);
+                    self.queue_out(Self::container(TYPE_RESPONSE, 0x2005, tid, &[]));
                 }
                 OC_GET_OBJECT_HANDLES => {
                     let mut d = Vec::new();

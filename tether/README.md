@@ -36,6 +36,9 @@ Ini sama seperti yang dilakukan aplikasi tethering lain dan pulih sendiri setela
   "ada foto baru?" beberapa kali per detik, lalu menyalin file begitu kamera selesai menulis ke kartu.
   Satu-satunya hal yang diatur di kamera adalah *simpan ke kartu memori*, supaya foto tidak pernah hanya
   ada di komputer.
+- **Sony** (mis. a6000, a7): set *USB Connection* kamera ke **PC Remote**. Aplikasi melakukan handshake
+  Sony (seperti gphoto2) lalu mengambil tiap jepretan dari memori kamera. Pada sebagian model Sony,
+  mode PC Remote menyimpan foto **hanya ke komputer**, tidak ke kartu.
 - Merek lain: event standar PTP `ObjectAdded`, ditambah cek daftar file tiap 2 detik.
 - **macOS:** libusb (dibundel di dalam aplikasi). **Windows:** driver bawaan Windows (WPD / MTP extension),
   jadi Explorer tetap bisa membuka kamera seperti biasa.

@@ -153,6 +153,8 @@ impl Worker {
         self.log.ui("ok", format!("{name} terhubung lewat {}. Silakan memotret.", cam.t.kind()));
         if di.is_canon_eos() {
             self.watch_canon(cam)
+        } else if di.is_sony_remote() {
+            self.watch_sony(cam)
         } else {
             self.watch_generic(cam)
         }
@@ -232,10 +234,62 @@ impl Worker {
         Ok(Vec::new())
     }
 
+    // ---------------- Sony (PC Remote mode) ----------------
+
+    /// Sony bodies only allow shooting while connected in "PC Remote" USB mode. After the
+    /// SDIO handshake (as libgphoto2 does) every shot is announced with event 0xC201 and
+    /// waits in camera memory under the fixed handle 0xFFFFC001 until the host fetches it.
+    fn watch_sony(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
+        // phases 1 and 2, extended device info (protocol 300, else 200), phase 3
+        let r1 = cam.t.transact(OC_SONY_SDIO_CONNECT, &[1, 0, 0], None, true);
+        self.log.debug(format!("SDIOConnect(1): {:?}", r1.as_ref().map(|r| r.code)));
+        if let Err(e @ PtpError::Io(_)) = r1 { return Err(e); }
+        let r2 = cam.t.transact(OC_SONY_SDIO_CONNECT, &[2, 0, 0], None, true);
+        self.log.debug(format!("SDIOConnect(2): {:?}", r2.as_ref().map(|r| r.code)));
+        if let Err(e @ PtpError::Io(_)) = r2 { return Err(e); }
+        let ok300 = matches!(cam.t.transact(OC_SONY_GET_EXT_DEVICE_INFO, &[0x12C], None, true), Ok(ref r) if r.code == RC_OK);
+        if !ok300 {
+            let r = cam.t.transact(OC_SONY_GET_EXT_DEVICE_INFO, &[0xC8], None, true);
+            self.log.debug(format!("GetExtDeviceInfo(200): {:?}", r.as_ref().map(|r| r.code)));
+            if let Err(e @ PtpError::Io(_)) = r { return Err(e); }
+        }
+        let r3 = cam.t.transact(OC_SONY_SDIO_CONNECT, &[3, 0, 0], None, true);
+        self.log.debug(format!("SDIOConnect(3): {:?}", r3.as_ref().map(|r| r.code)));
+        if let Err(e @ PtpError::Io(_)) = r3 { return Err(e); }
+
+        while !self.stopped() {
+            let Some(ev) = cam.t.poll_event(250)? else { continue };
+            self.log.debug(format!("sony event 0x{:04X} {:08X?}", ev.code, ev.params));
+            if ev.code == EC_SONY_OBJECT_ADDED || ev.code == EC_OBJECT_ADDED {
+                let h = ev.params.first().copied().unwrap_or(SONY_SHOT_HANDLE);
+                // RAW+JPEG arrive one after another under the same handle.
+                for _ in 0..3 {
+                    if !self.copy_by_handle(cam, h)? {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    if h != SONY_SHOT_HANDLE {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // ---------------- Other cameras (standard PTP) ----------------
 
     fn watch_generic(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
-        let mut known: HashSet<u32> = cam.object_handles().unwrap_or_default().into_iter().collect();
+        let mut known: HashSet<u32> = HashSet::new();
+        let mut can_scan = true;
+        match cam.object_handles() {
+            Ok(h) => known.extend(h),
+            Err(e @ PtpError::Io(_)) => return Err(e),
+            Err(e) => {
+                can_scan = false;
+                self.log.debug(format!("GetObjectHandles not usable ({e}); relying on events only"));
+            }
+        }
         self.log.debug(format!("generic mode: {} objects on camera", known.len()));
         let mut last_scan = Instant::now();
         while !self.stopped() {
@@ -254,9 +308,17 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(250));
             }
             // Fallback for cameras that do not send ObjectAdded: compare the file list.
-            if last_scan.elapsed() > Duration::from_secs(2) {
+            if can_scan && last_scan.elapsed() > Duration::from_secs(2) {
                 last_scan = Instant::now();
-                let now = cam.object_handles()?;
+                let now = match cam.object_handles() {
+                    Ok(n) => n,
+                    Err(e @ PtpError::Io(_)) => return Err(e),
+                    Err(e) => {
+                        can_scan = false;
+                        self.log.debug(format!("GetObjectHandles failed ({e}); relying on events only"));
+                        continue;
+                    }
+                };
                 let mut new: Vec<u32> = now.iter().copied().filter(|h| !known.contains(h)).collect();
                 new.sort_unstable();
                 for h in new {
@@ -268,19 +330,21 @@ impl Worker {
         Ok(())
     }
 
-    fn copy_by_handle(&mut self, cam: &mut Camera<dyn Transport>, h: u32) -> Result<()> {
+    /// Returns Ok(true) when an object was found (copied or skipped on purpose).
+    fn copy_by_handle(&mut self, cam: &mut Camera<dyn Transport>, h: u32) -> Result<bool> {
         let info = match cam.object_info(h) {
             Ok(i) => i,
             Err(e @ PtpError::Io(_)) => return Err(e),
             Err(e) => {
                 self.log.debug(format!("GetObjectInfo 0x{h:08X} failed: {e}"));
-                return Ok(());
+                return Ok(false);
             }
         };
         if info.format == OFC_ASSOCIATION {
-            return Ok(());
+            return Ok(true);
         }
-        self.copy(cam, h, &info.filename, info.size as u64)
+        self.copy(cam, h, &info.filename, info.size as u64)?;
+        Ok(true)
     }
 
     // ---------------- Download ----------------
@@ -306,7 +370,14 @@ impl Worker {
         let data = {
             let mut tries = 0;
             loop {
-                match cam.t.transact(OC_GET_OBJECT, &[handle], None, true)? {
+                let res = match cam.t.transact(OC_GET_OBJECT, &[handle], None, true) {
+                    Err(PtpError::Stall) => {
+                        self.log.ui("warn", format!("Kamera menolak mengirim {name}"));
+                        return Ok(());
+                    }
+                    other => other?,
+                };
+                match res {
                     r if r.code == RC_OK => break r.data,
                     r if r.code == RC_DEVICE_BUSY && tries < 50 => {
                         tries += 1;
@@ -433,14 +504,23 @@ mod tests {
     }
 
     fn run_case(canon: bool) {
+        run_cam(if canon { SimCamera::new(true) } else { SimCamera::new(false) }, canon)
+    }
+
+    #[test]
+    fn sony_pc_remote_flow() {
+        run_cam(SimCamera::new_sony(), false)
+    }
+
+    fn run_cam(cam: SimCamera, canon: bool) {
+        let sony = cam.st.lock().unwrap().sony;
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let dir = std::env::temp_dir().join(format!("mt-test-{}-{}", canon, std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mt-test-{}-{}-{}", canon, sony, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sink = Arc::new(Collect(Mutex::new(Vec::new())));
         let sink_dyn: Arc<dyn Sink> = sink.clone();
         let lib = Library::new(dir.clone(), sink_dyn.clone()).unwrap();
-        let cam = SimCamera::new(canon);
         // a photo already on the card before connecting must NOT be copied
         cam.shoot("OLD_0001.JPG", tiny_jpeg());
         let t = Tether::start(Box::new(SimBackend { cam: cam.clone(), given: false }), lib.clone(), sink_dyn, rt.handle().clone());
@@ -452,9 +532,14 @@ mod tests {
             assert_eq!(st.event_mode, 1);
             assert_eq!(st.capture_dest, 4, "must keep photos on the card");
         }
+        if sony {
+            assert!(wait_for(|| cam.st.lock().unwrap().sony_handshake == vec![1, 2, 3], 3), "sony handshake");
+        }
         cam.shoot("IMG_0002.JPG", tiny_jpeg());
         cam.shoot("IMG_0002.CR3", b"not really raw".to_vec());
-        cam.shoot("MVI_0003.MP4", vec![0u8; 100]);
+        if !sony {
+            cam.shoot("MVI_0003.MP4", vec![0u8; 100]);
+        }
         assert!(wait_for(|| lib.photos().len() == 1 && lib.photos()[0].raw_path.is_some() && lib.photos()[0].jpeg_path.is_some(), 8), "photo not processed: {:?}", lib.photos());
         assert!(dir.join("IMG_0002.JPG").exists());
         assert!(dir.join("IMG_0002.CR3").exists());

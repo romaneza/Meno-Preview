@@ -25,6 +25,14 @@ pub const OC_CANON_EOS_SET_EVENT_MODE: u16 = 0x9115;
 pub const OC_CANON_EOS_GET_EVENT: u16 = 0x9116;
 pub const OC_CANON_EOS_TRANSFER_COMPLETE: u16 = 0x9117;
 
+// Sony vendor operations ("PC Remote" mode)
+pub const OC_SONY_SDIO_CONNECT: u16 = 0x9201;
+pub const OC_SONY_GET_EXT_DEVICE_INFO: u16 = 0x9202;
+pub const EC_SONY_OBJECT_ADDED: u16 = 0xC201;
+/// Sony keeps a shot taken in PC Remote mode under this fixed handle until it is fetched.
+pub const SONY_SHOT_HANDLE: u32 = 0xFFFF_C001;
+pub const VENDOR_SONY: u32 = 0x11;
+
 // ---- Response codes ----
 pub const RC_OK: u16 = 0x2001;
 pub const RC_DEVICE_BUSY: u16 = 0x2019;
@@ -50,6 +58,8 @@ pub enum PtpError {
     Io(String),
     /// Malformed data from the camera.
     Protocol(String),
+    /// The camera stalled the USB pipe: it refused this operation (pipe has been reset).
+    Stall,
 }
 
 impl fmt::Display for PtpError {
@@ -58,6 +68,7 @@ impl fmt::Display for PtpError {
             PtpError::Response(op, rc) => write!(f, "kamera menolak perintah 0x{op:04X} (kode 0x{rc:04X})"),
             PtpError::Io(s) => write!(f, "koneksi USB: {s}"),
             PtpError::Protocol(s) => write!(f, "data PTP tidak valid: {s}"),
+            PtpError::Stall => write!(f, "kamera menolak perintah (USB stall)"),
         }
     }
 }
@@ -212,6 +223,11 @@ impl DeviceInfo {
     pub fn is_canon_eos(&self) -> bool {
         let canon = self.vendor_ext_id == VENDOR_CANON || self.manufacturer.to_lowercase().contains("canon");
         canon && self.supports(OC_CANON_EOS_GET_EVENT)
+    }
+
+    pub fn is_sony_remote(&self) -> bool {
+        let sony = self.vendor_ext_id == VENDOR_SONY || self.manufacturer.to_lowercase().contains("sony");
+        sony && self.supports(OC_SONY_SDIO_CONNECT)
     }
 
     /// "Canon EOS R5" (avoids "Canon Inc. Canon EOS R5").

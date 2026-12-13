@@ -174,13 +174,27 @@ fn io(e: rusb::Error) -> PtpError {
     PtpError::Io(e.to_string())
 }
 
+impl RusbPipe {
+    /// A stalled endpoint means the camera refused the operation. Clear the halt so the
+    /// session can continue, and report it as a refusal instead of a lost connection.
+    fn map(&self, e: rusb::Error) -> PtpError {
+        if e == rusb::Error::Pipe {
+            let _ = self.h.clear_halt(self.ep.bulk_in);
+            let _ = self.h.clear_halt(self.ep.bulk_out);
+            PtpError::Stall
+        } else {
+            io(e)
+        }
+    }
+}
+
 impl Pipe for RusbPipe {
     fn bulk_out(&mut self, data: &[u8], timeout_ms: u64) -> Result<usize> {
-        self.h.write_bulk(self.ep.bulk_out, data, Duration::from_millis(timeout_ms)).map_err(io)
+        self.h.write_bulk(self.ep.bulk_out, data, Duration::from_millis(timeout_ms)).map_err(|e| self.map(e))
     }
 
     fn bulk_in(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize> {
-        self.h.read_bulk(self.ep.bulk_in, buf, Duration::from_millis(timeout_ms)).map_err(io)
+        self.h.read_bulk(self.ep.bulk_in, buf, Duration::from_millis(timeout_ms)).map_err(|e| self.map(e))
     }
 
     fn interrupt_in(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<Option<usize>> {
@@ -191,6 +205,11 @@ impl Pipe for RusbPipe {
         match self.h.read_interrupt(ep, buf, Duration::from_millis(timeout_ms)) {
             Ok(n) => Ok(Some(n)),
             Err(rusb::Error::Timeout) => Ok(None),
+            Err(rusb::Error::Pipe) => {
+                // Interrupt pipe stalled: clear it and treat as "no event".
+                let _ = self.h.clear_halt(ep);
+                Ok(None)
+            }
             Err(e) => Err(io(e)),
         }
     }
