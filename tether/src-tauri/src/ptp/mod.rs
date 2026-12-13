@@ -30,6 +30,7 @@ pub const OC_CANON_EOS_SET_REQUEST_OLC_INFO_GROUP: u16 = 0x913D;
 // Sony vendor operations ("PC Remote" mode)
 pub const OC_SONY_SDIO_CONNECT: u16 = 0x9201;
 pub const OC_SONY_GET_EXT_DEVICE_INFO: u16 = 0x9202;
+pub const OC_SONY_GET_ALL_EXT_DEVICE_PROP_INFO: u16 = 0x9209;
 pub const EC_SONY_OBJECT_ADDED: u16 = 0xC201;
 /// Sony keeps a shot taken in PC Remote mode under this fixed handle until it is fetched.
 pub const SONY_SHOT_HANDLE: u32 = 0xFFFF_C001;

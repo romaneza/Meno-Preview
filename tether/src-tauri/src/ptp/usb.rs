@@ -202,6 +202,8 @@ pub mod sim {
         pub sony: bool,
         pub sony_queue: VecDeque<(String, Vec<u8>)>,
         pub sony_handshake: Vec<u32>,
+        pub sony_last: Option<(String, Vec<u8>)>,
+        pub sony_repeat: u32,
     }
 
     #[derive(Clone)]
@@ -321,7 +323,7 @@ pub mod sim {
                     put_string(&mut d, "");
                     put_u16(&mut d, 0);
                     let ops: Vec<u16> = if st.sony {
-                        vec![0x1001, 0x1002, 0x1003, 0x1008, 0x1009, 0x9201, 0x9202]
+                        vec![0x1001, 0x1002, 0x1003, 0x1008, 0x1009, 0x9201, 0x9202, 0x9209]
                     } else if st.canon {
                         vec![0x1001, 0x1002, 0x1003, 0x1007, 0x1008, 0x1009, 0x9110, 0x9114, 0x9115, 0x9116, 0x9117]
                     } else {
@@ -402,10 +404,30 @@ pub mod sim {
                     drop(st);
                     data(self, &[0u8; 8]);
                 }
+                OC_SONY_GET_ALL_EXT_DEVICE_PROP_INFO if st.sony => {
+                    // header + a dummy u8 prop + ObjectInMemory (0xD215, u16)
+                    let mut d = vec![2, 0, 0, 0, 0, 0, 0, 0];
+                    d.extend_from_slice(&[0x07, 0x50, 0x02, 0x00, 1, 1, 5, 5, 0]);
+                    let n = st.sony_queue.len() as u16;
+                    d.extend_from_slice(&[0x15, 0xD2, 0x04, 0x00, 0, 1]);
+                    put_u16(&mut d, 0);
+                    put_u16(&mut d, if n > 0 { 0x8000 + n } else { 0 });
+                    d.push(0);
+                    drop(st);
+                    data(self, &d);
+                }
                 _ if st.sony && (op == OC_GET_OBJECT_INFO || op == OC_GET_OBJECT) => {
-                    let front = st.sony_queue.front().cloned();
+                    // Like the a6000: with nothing pending it serves the last image again
+                    // under a new name.
+                    let mut front = st.sony_queue.front().cloned();
                     if op == OC_GET_OBJECT && front.is_some() {
-                        st.sony_queue.pop_front();
+                        st.sony_last = st.sony_queue.pop_front();
+                    }
+                    if front.is_none() {
+                        if let Some((name, b)) = st.sony_last.clone() {
+                            st.sony_repeat += 1;
+                            front = Some((format!("{}{}", st.sony_repeat, name), b));
+                        }
                     }
                     drop(st);
                     let Some((name, bytes)) = front else {

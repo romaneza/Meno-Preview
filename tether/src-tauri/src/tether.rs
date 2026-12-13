@@ -250,6 +250,8 @@ impl Worker {
                         }
                     }
                     EosEvent::PropAvail { .. } => {}
+                    // routine status/OLC/storage updates: not worth logging
+                    EosEvent::Other(0xC1A5 | 0xC18B | 0xC185 | 0xC184 | 0xC1F6 | 0xC18E) => {}
                     EosEvent::Other(t) => self.log.debug(format!("event 0x{t:04X}")),
                 }
             }
@@ -317,22 +319,79 @@ impl Worker {
 
         while !self.stopped() {
             let Some(ev) = cam.t.poll_event(250)? else { continue };
-            self.log.debug(format!("sony event 0x{:04X} {:08X?}", ev.code, ev.params));
+            if ev.code != 0xC203 {
+                self.log.debug(format!("sony event 0x{:04X} {:08X?}", ev.code, ev.params));
+            }
             if ev.code == EC_SONY_OBJECT_ADDED || ev.code == EC_OBJECT_ADDED {
                 let h = ev.params.first().copied().unwrap_or(SONY_SHOT_HANDLE);
-                // RAW+JPEG arrive one after another under the same handle.
-                for _ in 0..3 {
-                    if !self.copy_by_handle(cam, h)? {
+                if h != SONY_SHOT_HANDLE {
+                    self.copy_by_handle(cam, h)?;
+                    continue;
+                }
+                // Each shot waits in camera memory under the fixed handle. The property
+                // ObjectInMemory (0xD215) tells how many: > 0x8000 means one is ready
+                // (libgphoto2). Fetching when nothing is pending makes the a6000 serve the
+                // last image again under a new name, and eventually drop off the bus.
+                let mut fetched = 0;
+                let mut exts: Vec<String> = Vec::new();
+                let started = Instant::now();
+                loop {
+                    let pending = self.sony_in_memory(cam)?;
+                    match pending {
+                        Some(n) if n > 0x8000 => {}
+                        Some(_) => {
+                            // nothing (more) in memory: wait a little for a slow body, then stop
+                            if fetched == 0 && started.elapsed() < Duration::from_secs(3) {
+                                std::thread::sleep(Duration::from_millis(150));
+                                continue;
+                            }
+                            break;
+                        }
+                        // property not readable: one fetch per event, a second only for
+                        // the other half of RAW+JPEG
+                        None if fetched >= 2 => break,
+                        None => {}
+                    }
+                    let info = match cam.object_info(h) {
+                        Ok(i) => i,
+                        Err(e @ PtpError::Io(_)) => return Err(e),
+                        Err(e) => {
+                            self.log.debug(format!("sony GetObjectInfo: {e}"));
+                            break;
+                        }
+                    };
+                    let ext = Path::new(&info.filename)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if pending.is_none() && exts.contains(&ext) {
+                        self.log.debug(format!("sony: {} looks like a repeat, stop", info.filename));
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
-                    if h != SONY_SHOT_HANDLE {
+                    exts.push(ext);
+                    self.copy(cam, h, &info.filename, info.size as u64)?;
+                    fetched += 1;
+                    if fetched >= 6 {
                         break;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Sony ObjectInMemory (0xD215) from GetAllExtDevicePropInfo (0x9209), or None when
+    /// it can't be read. The reply is a list of property descriptors; the entry we need
+    /// starts with code 0xD215, data type 0x0004 (u16), then getset, isenabled, default
+    /// u16 and current u16.
+    fn sony_in_memory(&self, cam: &mut Camera<dyn Transport>) -> Result<Option<u16>> {
+        let r = match cam.t.transact(OC_SONY_GET_ALL_EXT_DEVICE_PROP_INFO, &[], None, true) {
+            Ok(r) if r.code == RC_OK => r,
+            Ok(_) => return Ok(None),
+            Err(e @ PtpError::Io(_)) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        Ok(find_sony_u16_prop(&r.data, 0xD215))
     }
 
     // ---------------- Other cameras (standard PTP) ----------------
@@ -472,6 +531,16 @@ impl Worker {
     }
 }
 
+/// Find a u16 Sony property's current value in a GetAllExtDevicePropInfo reply.
+pub fn find_sony_u16_prop(data: &[u8], code: u16) -> Option<u16> {
+    let pat = [code as u8, (code >> 8) as u8, 0x04, 0x00];
+    // skip the 8-byte header (entry count + reserved)
+    let start = 8.min(data.len());
+    let pos = data[start..].windows(4).position(|w| w == pat)? + start;
+    let cur = pos + 6 + 2;
+    data.get(cur..cur + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
 }
@@ -603,6 +672,10 @@ mod tests {
         assert!(dir.join("IMG_0002.JPG").exists());
         assert!(dir.join("IMG_0002.CR3").exists());
         assert!(!dir.join("OLD_0001.JPG").exists());
+        // no repeated fetches (a6000 serves the last image again under a new name)
+        std::thread::sleep(Duration::from_millis(500));
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        assert_eq!(files.len(), 3, "expected JPG + CR3 + log, got {files:?}");
         assert!(!dir.join("MVI_0003.MP4").exists());
         let p = &lib.photos()[0];
         assert_eq!(p.name, "IMG_0002.JPG");
@@ -614,6 +687,9 @@ mod tests {
         let events = sink.0.lock().unwrap();
         assert!(events.iter().any(|(e, p)| e == "camera" && p["connected"] == true));
         assert!(events.iter().any(|(e, p)| e == "camera" && p["connected"] == false));
+        if sony {
+            assert_eq!(cam.st.lock().unwrap().sony_repeat, 0, "fetched a repeat");
+        }
         assert!(dir.join(LOG_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -626,6 +702,14 @@ mod tests {
     #[test]
     fn generic_ptp_flow() {
         run_case(false);
+    }
+
+    #[test]
+    fn sony_prop_scan() {
+        let mut d = vec![0u8; 8];
+        d.extend_from_slice(&[0x15, 0xD2, 0x04, 0x00, 0, 1, 0, 0, 0x01, 0x80]);
+        assert_eq!(find_sony_u16_prop(&d, 0xD215), Some(0x8001));
+        assert_eq!(find_sony_u16_prop(&d[..12], 0xD215), None);
     }
 
     #[test]
