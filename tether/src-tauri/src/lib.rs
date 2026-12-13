@@ -22,6 +22,8 @@ pub struct Settings {
     pub save_dir: String,
     /// Put each day's photos in a YYYY-MM-DD subfolder.
     pub date_subfolder: bool,
+    /// "jpeg" = copy JPEG/HEIF only (faster), anything else = JPEG + RAW.
+    pub file_mode: String,
 }
 
 impl Default for Settings {
@@ -30,7 +32,7 @@ impl Default for Settings {
             .or_else(dirs::home_dir)
             .unwrap_or_else(std::env::temp_dir)
             .join("MenoTether");
-        Self { save_dir: base.to_string_lossy().to_string(), date_subfolder: true }
+        Self { save_dir: base.to_string_lossy().to_string(), date_subfolder: true, file_mode: "all".into() }
     }
 }
 
@@ -116,7 +118,11 @@ async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Set
         }
         std::fs::write(&p, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
     }
-    state.0.lock().await.settings = settings;
+    let mut inner = state.0.lock().await;
+    if let Some(t) = &inner.tether {
+        t.jpeg_only.store(settings.file_mode == "jpeg", std::sync::atomic::Ordering::SeqCst);
+    }
+    inner.settings = settings;
     Ok(())
 }
 
@@ -158,6 +164,7 @@ async fn start_tether(app: AppHandle, state: State<'_, AppState>) -> Result<Stat
         }
     };
     let t = tether::Tether::start(platform_backend(), lib.clone(), sink.clone(), tokio::runtime::Handle::current());
+    t.jpeg_only.store(settings.file_mode == "jpeg", std::sync::atomic::Ordering::SeqCst);
     sink.log("ok", format!("MenoTether lite v{}: menunggu kamera di kabel USB. Folder: {}", env!("CARGO_PKG_VERSION"), root.display()));
     inner.tether = Some(t);
     inner.library = Some(lib);

@@ -81,9 +81,16 @@
           <span class="folder-row"><input name="save_dir" required /><button type="button" id="btnPick" class="btn tiny">Pilih…</button></span>
         </label>
         <label class="check wide"><input name="date_subfolder" type="checkbox" /> Buat subfolder per tanggal (YYYY-MM-DD)</label>
+        <label class="wide">File yang disalin
+          <select name="file_mode">
+            <option value="all">JPEG + RAW</option>
+            <option value="jpeg">JPEG saja (lebih cepat, RAW tetap di kartu)</option>
+          </select>
+        </label>
       </div>
       <p class="muted small">Setiap foto yang dijepret disalin dari kamera ke folder ini lewat kabel USB.
-        Kamera tidak dikendalikan: semua pengaturan dan tombol shutter tetap di kamera.</p>
+        Kamera tidak dikendalikan: semua pengaturan dan tombol shutter tetap di kamera.
+        Sony mode PC Remote selalu menyalin semua file, karena foto hanya tersimpan di komputer.</p>
       <div class="dlg-actions">
         <button type="button" id="btnCancel" class="btn ghost">Batal</button>
         <button type="submit" id="btnSave" class="btn primary">Simpan</button>

@@ -320,6 +320,7 @@ function openSettings() {
   const f = el.form, s = S.settings;
   f.elements.save_dir.value = s.save_dir || "";
   f.elements.date_subfolder.checked = !!s.date_subfolder;
+  f.elements.file_mode.value = s.file_mode === "jpeg" ? "jpeg" : "all";
   el.dlg.classList.remove("hidden");
 }
 function dlgOpen() { return !el.dlg.classList.contains("hidden"); }
@@ -337,6 +338,7 @@ el.form.addEventListener("submit", async (ev) => {
   const s = {
     save_dir: f.elements.save_dir.value.trim(),
     date_subfolder: f.elements.date_subfolder.checked,
+    file_mode: f.elements.file_mode.value,
   };
   try {
     await invoke("save_settings", { settings: s });
@@ -394,7 +396,7 @@ init().catch((e) => addLog("error", String(e)));
 
 // ---------- Browser mock (only used when opened outside Tauri) ----------
 function mockInvoke(cmd) {
-  const settings = { save_dir: "~/Pictures/MenoTether", date_subfolder: true };
+  const settings = { save_dir: "~/Pictures/MenoTether", date_subfolder: true, file_mode: "all" };
   window.__mock = window.__mock || { running: false, photos: [] };
   const m = window.__mock;
   switch (cmd) {

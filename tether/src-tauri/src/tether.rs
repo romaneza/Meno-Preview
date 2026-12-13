@@ -62,6 +62,8 @@ pub struct Tether {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub camera: Arc<Mutex<Option<String>>>,
+    /// Skip RAW files (copy JPEG/HEIF only). Can be changed while running.
+    pub jpeg_only: Arc<AtomicBool>,
 }
 
 impl Tether {
@@ -69,9 +71,20 @@ impl Tether {
         let stop = Arc::new(AtomicBool::new(false));
         let camera = Arc::new(Mutex::new(None));
         let log = Logger::new(sink, &lib.root);
-        let w = Worker { stop: stop.clone(), camera: camera.clone(), lib, log, rt, backend };
+        let jpeg_only = Arc::new(AtomicBool::new(false));
+        let w = Worker {
+            stop: stop.clone(),
+            camera: camera.clone(),
+            jpeg_only: jpeg_only.clone(),
+            raw_only_only_warned: false,
+            sony: false,
+            lib,
+            log,
+            rt,
+            backend,
+        };
         let thread = std::thread::Builder::new().name("tether".into()).spawn(move || w.run()).ok();
-        Self { stop, thread, camera }
+        Self { stop, thread, camera, jpeg_only }
     }
 
     /// Stop the worker and wait for it to release the camera.
@@ -96,6 +109,10 @@ struct Worker {
     log: Logger,
     rt: tokio::runtime::Handle,
     backend: Box<dyn Backend>,
+    jpeg_only: Arc<AtomicBool>,
+    raw_only_only_warned: bool,
+    /// Sony PC Remote: the shot exists only in camera RAM, so it is always copied.
+    sony: bool,
 }
 
 impl Worker {
@@ -300,6 +317,7 @@ impl Worker {
     /// SDIO handshake (as libgphoto2 does) every shot is announced with event 0xC201 and
     /// waits in camera memory under the fixed handle 0xFFFFC001 until the host fetches it.
     fn watch_sony(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
+        self.sony = true;
         // phases 1 and 2, extended device info (protocol 300, else 200), phase 3
         let r1 = cam.t.transact(OC_SONY_SDIO_CONNECT, &[1, 0, 0], None, true);
         self.log.debug(format!("SDIOConnect(1): {:?}", r1.as_ref().map(|r| r.code)));
@@ -503,6 +521,14 @@ impl Worker {
         let kind = media::classify(Path::new(&name));
         if kind == Kind::Other {
             self.log.ui("info", format!("Dilewati (bukan foto): {name}"));
+            return Ok(());
+        }
+        if kind == Kind::Raw && self.jpeg_only.load(Ordering::SeqCst) && !self.sony {
+            self.log.debug(format!("{name}: RAW skipped (JPEG only)"));
+            if !self.raw_only_only_warned {
+                self.raw_only_only_warned = true;
+                self.log.ui("info", "Mode JPEG saja: file RAW tidak disalin (tetap ada di kartu kamera).");
+            }
             return Ok(());
         }
         let started = Instant::now();
@@ -748,6 +774,28 @@ mod tests {
         assert!(wait_for(|| (1..=4).all(|i| dir.join(format!("DSC0000{i}.JPG")).exists()), 8), "burst not copied");
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(cam.st.lock().unwrap().sony_repeat, 0, "fetched a repeat");
+        t.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_only_skips_raw() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("mt-jpeg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink: Arc<dyn Sink> = Arc::new(Collect(Mutex::new(Vec::new())));
+        let lib = Library::new(dir.clone(), sink.clone()).unwrap();
+        let cam = SimCamera::new(true);
+        let t = Tether::start(Box::new(SimBackend { cam: cam.clone(), given: false }), lib.clone(), sink, rt.handle().clone());
+        t.jpeg_only.store(true, Ordering::SeqCst);
+        assert!(wait_for(|| cam.st.lock().unwrap().capture_dest == 1, 8));
+        std::thread::sleep(Duration::from_millis(300));
+        cam.shoot("IMG_0009.CR3", b"raw".to_vec());
+        cam.shoot("IMG_0009.JPG", tiny_jpeg());
+        assert!(wait_for(|| dir.join("IMG_0009.JPG").exists(), 5));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!dir.join("IMG_0009.CR3").exists());
         t.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

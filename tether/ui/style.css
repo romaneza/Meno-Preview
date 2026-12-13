@@ -118,7 +118,7 @@ body { display: flex; flex-direction: column; user-select: none; -webkit-user-se
 .grid label.wide { grid-column: span 2; }
 .grid label.check { flex-direction: row; align-items: center; color: var(--text); }
 .grid label.check input { margin: 0 8px 0 0; }
-.grid input:not([type=checkbox]) { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+.grid input:not([type=checkbox]), .grid select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
   border-radius: 6px; padding: 7px 9px; width: 100%; user-select: text; -webkit-user-select: text; }
 .grid input[type=checkbox] { accent-color: var(--accent); }
 .folder-row { display: flex; }
