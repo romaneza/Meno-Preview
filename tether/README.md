@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="MenoTether lite" />
+
 # MenoTether lite
 
 **MenoPreview versi kabel.** Colok kamera ke Mac atau PC Windows dengan kabel USB, jepret seperti biasa,
