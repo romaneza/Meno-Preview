@@ -152,7 +152,7 @@ impl Worker {
         self.log.emit("camera", json!({ "connected": true, "name": name }));
         self.log.ui("ok", format!("{name} terhubung lewat {}. Silakan memotret.", cam.t.kind()));
         if di.is_canon_eos() {
-            self.watch_canon(cam)
+            self.watch_canon(cam, &di)
         } else if di.is_sony_remote() {
             self.watch_sony(cam)
         } else {
@@ -162,57 +162,74 @@ impl Worker {
 
     // ---------------- Canon EOS ----------------
 
-    fn watch_canon(&mut self, cam: &mut Camera<dyn Transport>) -> Result<()> {
+    fn watch_canon(&mut self, cam: &mut Camera<dyn Transport>, di: &DeviceInfo) -> Result<()> {
         if let Err(e) = cam.op(OC_CANON_EOS_SET_REMOTE_MODE, &[1]) {
             self.log.debug(format!("SetRemoteMode(1) failed: {e}"));
         }
         cam.op(OC_CANON_EOS_SET_EVENT_MODE, &[1])?;
-        // Keep shots on the memory card (4). Without this some bodies hold them in RAM
-        // for the computer, and they would be lost if the app closed.
-        let mut d = Vec::new();
-        put_u32(&mut d, 12);
-        put_u32(&mut d, DPC_CANON_EOS_CAPTURE_DESTINATION);
-        put_u32(&mut d, 4);
-        let mut dest_ok = false;
-        for attempt in 0..10 {
-            match cam.t.transact(OC_CANON_EOS_SET_DEVICE_PROP_VALUE_EX, &[], Some(&d), false) {
-                Ok(r) if r.code == RC_OK => {
-                    dest_ok = true;
-                    break;
-                }
-                Ok(r) => {
-                    self.log.debug(format!("set capture destination attempt {attempt}: 0x{:04X}", r.code));
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+        if di.supports(OC_CANON_EOS_SET_REQUEST_OLC_INFO_GROUP) {
+            match cam.t.transact(OC_CANON_EOS_SET_REQUEST_OLC_INFO_GROUP, &[0x1FFF], None, false) {
                 Err(e @ PtpError::Io(_)) => return Err(e),
-                Err(e) => {
-                    self.log.debug(format!("set capture destination attempt {attempt}: {e}"));
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+                r => self.log.debug(format!("SetRequestOLCInfoGroup -> {:?}", r.map(|r| r.code))),
             }
-        }
-        self.log.debug(format!("capture destination = card: {dest_ok}"));
-        // Tell the camera the computer has plenty of room, so it never shows "PC Full"
-        // (it does when it believes shots go to the computer and the host reported 0 bytes).
-        match cam.t.transact(OC_CANON_EOS_PC_HDD_CAPACITY, &[0x0FFF_FFFF, 0x0000_1000, 1], None, false) {
-            Ok(r) => self.log.debug(format!("PCHDDCapacity -> 0x{:04X}", r.code)),
-            Err(e @ PtpError::Io(_)) => return Err(e),
-            Err(e) => self.log.debug(format!("PCHDDCapacity failed: {e}")),
         }
 
         // The first GetEvent calls dump the camera's whole state (and sometimes existing
-        // folders/files). Skip that so only shots taken from now on are copied.
-        let start = Instant::now();
-        let mut drained = 0;
-        loop {
-            let evs = self.get_eos_events(cam)?;
-            drained += evs.len();
-            if (evs.is_empty() && start.elapsed() > Duration::from_millis(400)) || start.elapsed() > Duration::from_secs(4) {
-                break;
+        // folders/files). Skip that so only shots taken from now on are copied, but note
+        // where the camera currently stores shots.
+        let mut dest_now: Option<u32> = None;
+        let mut dest_avail: Vec<u32> = Vec::new();
+        let drained = self.drain_eos(cam, &mut dest_now, &mut dest_avail)?;
+        self.log.debug(format!(
+            "initial event dump: {drained} records skipped; capture destination now={dest_now:?} allowed={dest_avail:?}"
+        ));
+
+        // Keep shots on the memory card. 4 means "computer" (camera RAM, waiting for the
+        // host): that is what makes the camera say "PC Full". Use the camera's own card
+        // value (the first allowed value that is not 4), usually 1.
+        let card = dest_avail
+            .iter()
+            .copied()
+            .find(|v| *v != CANON_EOS_CAPTUREDEST_PC)
+            .or(dest_now.filter(|v| *v != 0 && *v != CANON_EOS_CAPTUREDEST_PC))
+            .unwrap_or(1);
+        let mut dest_ok = dest_now == Some(card);
+        if !dest_ok {
+            let mut d = Vec::new();
+            put_u32(&mut d, 12);
+            put_u32(&mut d, DPC_CANON_EOS_CAPTURE_DESTINATION);
+            put_u32(&mut d, card);
+            for attempt in 0..10 {
+                match cam.t.transact(OC_CANON_EOS_SET_DEVICE_PROP_VALUE_EX, &[], Some(&d), false) {
+                    Ok(r) if r.code == RC_OK => {
+                        dest_ok = true;
+                        break;
+                    }
+                    Ok(r) => self.log.debug(format!("set capture destination {card} attempt {attempt}: 0x{:04X}", r.code)),
+                    Err(e @ PtpError::Io(_)) => return Err(e),
+                    Err(e) => self.log.debug(format!("set capture destination {card} attempt {attempt}: {e}")),
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = self.get_eos_events(cam)?;
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
-        self.log.debug(format!("initial event dump: {drained} records skipped"));
+        self.log.debug(format!("capture destination = card ({card}): {dest_ok}"));
+        if !dest_ok {
+            // Could not switch to the card: shots go to the computer. Report free space so
+            // the camera does not refuse with "PC Full"; they arrive as RequestTransfer.
+            self.log.ui("warn", "Kamera tidak mau menyimpan ke kartu; foto hanya akan tersimpan di komputer ini.");
+            match cam.t.transact(OC_CANON_EOS_PC_HDD_CAPACITY, &[0x0FFF_FFFF, 0x0000_1000, 1], None, false) {
+                Ok(r) => self.log.debug(format!("PCHDDCapacity -> 0x{:04X}", r.code)),
+                Err(e @ PtpError::Io(_)) => return Err(e),
+                Err(e) => self.log.debug(format!("PCHDDCapacity failed: {e}")),
+            }
+        }
+        let mut n1 = None;
+        let mut n2 = Vec::new();
+        self.drain_eos(cam, &mut n1, &mut n2)?;
+        if let Some(v) = n1 {
+            self.log.debug(format!("capture destination after setup: {v}"));
+        }
 
         let mut seen: HashSet<u32> = HashSet::new();
         while !self.stopped() {
@@ -233,16 +250,40 @@ impl Worker {
                         }
                         let _ = cam.op(OC_CANON_EOS_TRANSFER_COMPLETE, &[handle]);
                     }
-                    EosEvent::Other(t) => {
-                        if t != 0xC189 && t != 0xC18A {
-                            self.log.debug(format!("event 0x{t:04X}"));
+                    EosEvent::PropValue { prop, value } => {
+                        if prop == DPC_CANON_EOS_CAPTURE_DESTINATION {
+                            self.log.debug(format!("capture destination changed to {value}"));
                         }
                     }
+                    EosEvent::PropAvail { .. } => {}
+                    EosEvent::Other(t) => self.log.debug(format!("event 0x{t:04X}")),
                 }
             }
             std::thread::sleep(Duration::from_millis(150));
         }
         Ok(())
+    }
+
+    /// Read events until the camera has nothing more to say (max ~4 s).
+    fn drain_eos(&self, cam: &mut Camera<dyn Transport>, now: &mut Option<u32>, avail: &mut Vec<u32>) -> Result<usize> {
+        let start = Instant::now();
+        let mut n = 0;
+        loop {
+            let evs = self.get_eos_events(cam)?;
+            let empty = evs.is_empty();
+            n += evs.len();
+            for ev in evs {
+                match ev {
+                    EosEvent::PropValue { prop, value } if prop == DPC_CANON_EOS_CAPTURE_DESTINATION => *now = Some(value),
+                    EosEvent::PropAvail { prop, values } if prop == DPC_CANON_EOS_CAPTURE_DESTINATION => *avail = values,
+                    _ => {}
+                }
+            }
+            if (empty && start.elapsed() > Duration::from_millis(400)) || start.elapsed() > Duration::from_secs(4) {
+                return Ok(n);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn get_eos_events(&self, cam: &mut Camera<dyn Transport>) -> Result<Vec<EosEvent>> {
@@ -553,7 +594,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(800));
             let st = cam.st.lock().unwrap();
             assert_eq!(st.event_mode, 1);
-            assert_eq!(st.capture_dest, 4, "must keep photos on the card");
+            assert_eq!(st.capture_dest, 1, "must keep photos on the card (1), never the computer (4)");
         }
         if sony {
             assert!(wait_for(|| cam.st.lock().unwrap().sony_handshake == vec![1, 2, 3], 3), "sony handshake");

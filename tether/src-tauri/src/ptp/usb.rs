@@ -354,6 +354,19 @@ pub mod sim {
                     put_u32(&mut rec, 0xC189); // PropValueChanged
                     put_u32(&mut rec, 0xD101);
                     put_u32(&mut rec, 3);
+                    // capture destination: currently "computer", allowed [4, 1]
+                    st.capture_dest = 4;
+                    put_u32(&mut rec, 16);
+                    put_u32(&mut rec, 0xC189);
+                    put_u32(&mut rec, DPC_CANON_EOS_CAPTURE_DESTINATION);
+                    put_u32(&mut rec, 4);
+                    put_u32(&mut rec, 28);
+                    put_u32(&mut rec, 0xC18A);
+                    put_u32(&mut rec, DPC_CANON_EOS_CAPTURE_DESTINATION);
+                    put_u32(&mut rec, 6);
+                    put_u32(&mut rec, 2);
+                    put_u32(&mut rec, 4);
+                    put_u32(&mut rec, 1);
                     st.pending_events.extend_from_slice(&rec);
                     drop(st);
                     ok(self, &[]);

@@ -25,6 +25,7 @@ pub const OC_CANON_EOS_SET_EVENT_MODE: u16 = 0x9115;
 pub const OC_CANON_EOS_GET_EVENT: u16 = 0x9116;
 pub const OC_CANON_EOS_TRANSFER_COMPLETE: u16 = 0x9117;
 pub const OC_CANON_EOS_PC_HDD_CAPACITY: u16 = 0x911A;
+pub const OC_CANON_EOS_SET_REQUEST_OLC_INFO_GROUP: u16 = 0x913D;
 
 // Sony vendor operations ("PC Remote" mode)
 pub const OC_SONY_SDIO_CONNECT: u16 = 0x9201;
@@ -46,8 +47,10 @@ pub const EC_STORE_ADDED: u16 = 0x4004;
 // ---- Object formats ----
 pub const OFC_ASSOCIATION: u16 = 0x3001;
 
-// Canon EOS device property: where shots are stored (4 = memory card).
+// Canon EOS device property: where shots are stored.
 pub const DPC_CANON_EOS_CAPTURE_DESTINATION: u32 = 0xD11C;
+/// CaptureDestination value meaning "the computer" (libgphoto2 PTP_CANON_EOS_CAPTUREDEST_HD).
+pub const CANON_EOS_CAPTUREDEST_PC: u32 = 4;
 
 pub const VENDOR_CANON: u32 = 11;
 
