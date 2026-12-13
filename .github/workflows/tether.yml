@@ -5,6 +5,8 @@ on:
   push:
     tags: ["tether-v*"]
     paths: ["tether/**", ".github/workflows/tether.yml"]
+  pull_request:
+    paths: ["tether/**", ".github/workflows/tether.yml"]
 
 jobs:
   build:
