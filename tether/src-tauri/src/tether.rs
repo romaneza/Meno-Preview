@@ -224,12 +224,6 @@ impl Worker {
                 Err(e) => self.log.debug(format!("PCHDDCapacity failed: {e}")),
             }
         }
-        let mut n1 = None;
-        let mut n2 = Vec::new();
-        self.drain_eos(cam, &mut n1, &mut n2)?;
-        if let Some(v) = n1 {
-            self.log.debug(format!("capture destination after setup: {v}"));
-        }
 
         let mut seen: HashSet<u32> = HashSet::new();
         while !self.stopped() {
@@ -590,8 +584,9 @@ mod tests {
         let t = Tether::start(Box::new(SimBackend { cam: cam.clone(), given: false }), lib.clone(), sink_dyn, rt.handle().clone());
         assert!(wait_for(|| t.camera.lock().unwrap().is_some(), 5), "camera never connected");
         if canon {
-            // wait for the initial event drain
-            std::thread::sleep(Duration::from_millis(800));
+            // wait for the initial event drain and setup
+            assert!(wait_for(|| cam.st.lock().unwrap().capture_dest == 1, 8), "capture destination never set to card");
+            std::thread::sleep(Duration::from_millis(300));
             let st = cam.st.lock().unwrap();
             assert_eq!(st.event_mode, 1);
             assert_eq!(st.capture_dest, 1, "must keep photos on the card (1), never the computer (4)");
