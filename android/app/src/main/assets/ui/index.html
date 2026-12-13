@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>MenoPreview</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Meno<span>Preview</span></div>
+    <div class="server">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText">Server mati</span>
+    </div>
+    <div class="spacer"></div>
+    <button id="btnSettings" class="btn ghost icon" title="Pengaturan" aria-label="Pengaturan">
+      <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M19.14 12.94a7.1 7.1 0 0 0 .06-.94 7.1 7.1 0 0 0-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7 7 0 0 0-1.62-.94l-.36-2.54A.5.5 0 0 0 13.9 2h-3.8a.5.5 0 0 0-.49.42l-.36 2.54a7 7 0 0 0-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.72 8.48a.5.5 0 0 0 .12.64l2.03 1.58a7.4 7.4 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.5.38 1.04.7 1.62.94l.36 2.54c.05.24.25.42.49.42h3.8c.24 0 .45-.18.49-.42l.36-2.54a7 7 0 0 0 1.62-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>
+    </button>
+    <button id="btnServer" class="btn primary">Mulai server</button>
+  </header>
+
+  <div id="connBar" class="connbar hidden">
+    <div class="conn-main">
+      <span class="conn-label">Server</span>
+      <span id="connIp" class="conn-ip"></span>
+      <span class="conn-label">Port</span>
+      <span id="connPort" class="conn-port"></span>
+    </div>
+    <div class="conn-sub">
+      <span id="connUser"></span>
+      <span id="connVia" class="muted"></span>
+      <span id="cameraPill" class="pill hidden">Kamera terhubung</span>
+    </div>
+  </div>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <main class="main">
+    <section id="viewer" class="viewer">
+      <img id="mainImg" alt="" draggable="false" />
+      <div id="empty" class="empty">
+        <h1>Menunggu foto dari kamera…</h1>
+        <p>Isi data ini di menu FTP kamera:</p>
+        <table id="emptyTable" class="kv"></table>
+        <p class="muted small">Kamera harus tersambung ke WiFi yang sama dengan HP ini,
+          atau ke <b>hotspot HP ini</b>. Panduan per merek ada di file PANDUAN.</p>
+      </div>
+      <div id="noPreview" class="empty hidden">
+        <h1>Pratinjau tidak tersedia</h1>
+        <p class="muted">File ini tidak berisi JPEG pratinjau (misalnya HEIF). File tetap tersimpan.</p>
+      </div>
+      <button id="followChip" class="chip on" title="Langsung tampilkan foto terbaru">● Ikuti terbaru</button>
+      <div class="viewer-hud">
+        <span id="zoomLabel"></span>
+        <button id="btnFit" class="btn tiny">Fit</button>
+        <button id="btn100" class="btn tiny">100%</button>
+        <button id="btnInfo" class="btn tiny info-btn">Info</button>
+      </div>
+      <div id="counter" class="counter"></div>
+    </section>
+
+    <aside id="side" class="side">
+      <div class="sheet-handle" id="sheetClose"><span></span></div>
+      <div class="panel">
+        <h2 id="photoName">—</h2>
+        <div id="badges" class="badges"></div>
+        <dl id="exif" class="exif"></dl>
+        <div class="row">
+          <button id="btnReveal" class="btn tiny ghost" disabled>Buka di Galeri</button>
+        </div>
+      </div>
+      <div class="panel log-panel">
+        <h3>Aktivitas <label class="ftp-toggle"><input type="checkbox" id="showFtp" /> detail FTP</label></h3>
+        <ul id="log" class="log"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="filmstrip-wrap">
+    <div id="filmstrip" class="filmstrip"></div>
+  </footer>
+
+  <dialog id="settingsDlg" class="dlg">
+    <form id="settingsForm" method="dialog">
+      <h2>Pengaturan</h2>
+      <div class="grid">
+        <label>Port FTP <input name="port" type="number" inputmode="numeric" min="1024" max="65535" required /></label>
+        <label>Username <input name="username" autocomplete="off" autocapitalize="off" placeholder="kosong = terima semua" /></label>
+        <label>Password <input name="password" autocomplete="off" autocapitalize="off" /></label>
+        <label>Port pasif mulai <input name="passive_start" type="number" inputmode="numeric" min="1024" max="65535" /></label>
+        <label>Port pasif akhir <input name="passive_end" type="number" inputmode="numeric" min="1024" max="65535" /></label>
+        <label class="check wide"><input name="allow_active" type="checkbox" /> Izinkan mode aktif (PORT)</label>
+        <label class="check wide"><input name="date_subfolder" type="checkbox" /> Subfolder per tanggal (YYYY-MM-DD)</label>
+        <label class="check wide"><input name="keep_screen_on" type="checkbox" /> Layar tetap menyala saat aplikasi dibuka</label>
+      </div>
+      <p class="muted small">Android tidak mengizinkan port di bawah 1024, jadi pakai 2121 (bawaan) dan isi port yang sama di kamera.</p>
+
+      <h3 class="sec">Penyimpanan &amp; latar belakang</h3>
+      <div class="perm">
+        <div><b>Folder simpan</b><div id="saveDir" class="mono small"></div></div>
+      </div>
+      <div class="perm">
+        <div><b>Akses semua file</b><div id="permStorage" class="small"></div></div>
+        <button type="button" id="btnGrantStorage" class="btn tiny">Beri izin</button>
+      </div>
+      <div class="perm">
+        <div><b>Baterai tanpa batasan</b><div id="permBattery" class="small"></div></div>
+        <button type="button" id="btnBattery" class="btn tiny">Atur</button>
+      </div>
+      <div class="perm">
+        <div><b>Notifikasi</b><div id="permNotif" class="small"></div></div>
+        <button type="button" id="btnNotif" class="btn tiny">Atur</button>
+      </div>
+
+      <div class="dlg-actions">
+        <button value="cancel" class="btn ghost" formnovalidate>Batal</button>
+        <button id="btnSave" value="save" class="btn primary">Simpan</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

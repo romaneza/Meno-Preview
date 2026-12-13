@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MenoPreview</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Meno<span>Preview</span></div>
+
+    <div class="server">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText">Server mati</span>
+    </div>
+
+    <div id="connInfo" class="conn" title="Masukkan data ini di pengaturan FTP kamera"></div>
+
+    <div id="cameraPill" class="pill hidden">Kamera terhubung</div>
+
+    <div class="spacer"></div>
+
+    <label class="toggle" title="Langsung tampilkan foto terbaru (Spasi)">
+      <input type="checkbox" id="autoAdvance" checked />
+      <span>Ikuti foto terbaru</span>
+    </label>
+    <button id="btnFolder" class="btn ghost" title="Buka folder foto">Folder</button>
+    <button id="btnSettings" class="btn ghost">Pengaturan</button>
+    <button id="btnServer" class="btn primary">Mulai server</button>
+  </header>
+
+  <main class="main">
+    <section id="viewer" class="viewer">
+      <img id="mainImg" alt="" draggable="false" />
+      <div id="empty" class="empty">
+        <h1>Menunggu foto dari kamera…</h1>
+        <p>Atur kamera untuk mengirim foto via FTP ke komputer ini:</p>
+        <table id="emptyTable" class="kv"></table>
+        <p class="muted">Kamera dan komputer harus berada di jaringan WiFi/LAN yang sama.<br />
+          Panduan per merek kamera ada di README.</p>
+      </div>
+      <div id="noPreview" class="empty hidden">
+        <h1>Pratinjau tidak tersedia</h1>
+        <p class="muted">File ini tidak berisi JPEG pratinjau (misalnya HEIF). File tetap tersimpan.</p>
+      </div>
+      <div class="viewer-hud">
+        <span id="zoomLabel">Fit</span>
+        <button id="btnFit" class="btn tiny" title="Pas layar (F)">Fit</button>
+        <button id="btn100" class="btn tiny" title="Ukuran asli 100% (1)">100%</button>
+      </div>
+      <div id="counter" class="counter"></div>
+    </section>
+
+    <aside class="side">
+      <div class="panel">
+        <h2 id="photoName">—</h2>
+        <div id="badges" class="badges"></div>
+        <dl id="exif" class="exif"></dl>
+        <div class="row">
+          <button id="btnReveal" class="btn tiny ghost" disabled>Tampilkan di folder</button>
+        </div>
+      </div>
+      <div class="panel log-panel">
+        <h3>Aktivitas</h3>
+        <ul id="log" class="log"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="filmstrip-wrap">
+    <div id="filmstrip" class="filmstrip"></div>
+  </footer>
+
+  <dialog id="settingsDlg" class="dlg">
+    <form id="settingsForm" method="dialog">
+      <h2>Pengaturan server FTP</h2>
+      <div class="grid">
+        <label>Port FTP <input name="port" type="number" min="1" max="65535" required /></label>
+        <label>Username <input name="username" autocomplete="off" placeholder="kosong = terima semua" /></label>
+        <label>Password <input name="password" autocomplete="off" /></label>
+        <label>Port pasif mulai <input name="passive_start" type="number" min="1024" max="65535" /></label>
+        <label>Port pasif akhir <input name="passive_end" type="number" min="1024" max="65535" /></label>
+        <label class="check"><input name="allow_active" type="checkbox" /> Izinkan mode aktif (PORT)</label>
+        <label class="wide">Folder simpan
+          <span class="folder-row"><input name="save_dir" required /><button type="button" id="btnPick" class="btn tiny">Pilih…</button></span>
+        </label>
+        <label class="check wide"><input name="date_subfolder" type="checkbox" /> Buat subfolder per tanggal (YYYY-MM-DD)</label>
+      </div>
+      <p class="muted small">Port 21 adalah bawaan kamera. Jika port 21 tidak bisa dipakai, gunakan 2121 dan isi port yang sama di kamera.
+        Mode pasif dipakai sebagian besar kamera; pastikan firewall mengizinkan aplikasi ini.</p>
+      <div class="dlg-actions">
+        <button value="cancel" class="btn ghost" formnovalidate>Batal</button>
+        <button id="btnSave" value="save" class="btn primary">Simpan</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

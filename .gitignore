@@ -1,0 +1,12 @@
+node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+android/.gradle/
+android/build/
+android/app/build/
+android/build-local/
+android/local.properties
+*.iml
+.idea/
+.DS_Store
+debug.keystore
